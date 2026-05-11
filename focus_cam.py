@@ -5,6 +5,8 @@ import os
 import cv2
 
 
+# Keep backend names centralized so config parsing and camera probing use
+# the same identifiers.
 BACKEND_CODES = {
     "auto": None,
     "any": getattr(cv2, "CAP_ANY", None),
@@ -25,6 +27,8 @@ LOG_LEVEL_CODES = {
 
 
 def laplacian_focus_score(gray):
+    # A sharper image tends to have stronger high-frequency detail, which
+    # increases the variance of the Laplacian response.
     return cv2.Laplacian(gray, cv2.CV_64F).var()
 
 
@@ -82,6 +86,8 @@ def load_config(path):
     if os.path.exists(path):
         config.read(path, encoding="utf-8")
 
+    # Read all runtime settings first, then normalize invalid values below so
+    # the rest of the app can assume a consistent config shape.
     camera_index = config.getint("camera", "index", fallback=2)
     backend = config.get("camera", "backend", fallback="auto").strip().lower()
     scan_max_index = config.getint("camera", "scan_max_index", fallback=10)
@@ -144,6 +150,7 @@ def open_camera(index, backend_name, width=None, height=None, fps=None, fourcc="
     else:
         cap = cv2.VideoCapture(index, backend_code)
     if cap.isOpened():
+        # Apply requested stream settings only after the device is open.
         set_camera_fourcc(cap, fourcc)
         set_camera_props(cap, width, height, fps)
         warmup_camera(cap, warmup_frames)
@@ -189,6 +196,8 @@ def scan_cameras(max_index, preferred_index=None, preferred_backend="auto",
         if backend_name not in backend_cycle and backend_name in BACKEND_CODES:
             backend_cycle.append(backend_name)
 
+    # Probe the preferred camera/backend first, then fall back to a broader
+    # scan so unplug/replug or index changes are handled automatically.
     for backend_name in backend_cycle:
         for index in range(max_index):
             add_candidate(index, backend_name)
@@ -272,6 +281,8 @@ def draw_focus_trend(frame, history, threshold, current_score, ema_score, status
     if not history:
         return
 
+    # Draw a lightweight HUD graph directly on the preview so focus changes
+    # remain visible while zooming or switching cameras.
     graph_margin = 20
     graph_h = 90
     graph_w = min(320, frame.shape[1] - graph_margin * 2)
@@ -368,6 +379,8 @@ def on_mouse(event, x, y, flags, state):
         roi_h = frame_h / zoom
         roi_x0 = state.get("center_x", frame_w / 2) - roi_w / 2
         roi_y0 = state.get("center_y", frame_h / 2) - roi_h / 2
+        # Preserve the point under the cursor while zooming so navigation
+        # feels anchored instead of jumping toward the frame center.
         focus_x = roi_x0 + (x / display_w) * roi_w
         focus_y = roi_y0 + (y / display_h) * roi_h
 
@@ -380,6 +393,8 @@ def on_mouse(event, x, y, flags, state):
         state["center_x"] = new_center_x
         state["center_y"] = new_center_y
     elif event == cv2.EVENT_RBUTTONDOWN:
+        # Two right-clicks define a measurement segment; the next right-click
+        # starts a fresh measurement.
         if state.get("measure_a") is None or state.get("measure_b") is not None:
             state["measure_a"] = (x, y)
             state["measure_b"] = None
@@ -472,6 +487,8 @@ def main():
         frame_h, frame_w = frame.shape[:2]
         if last_frame_size != (frame_w, frame_h):
             last_frame_size = (frame_w, frame_h)
+            # Fit oversized streams to the screen, but keep native pixels when
+            # the frame already fits comfortably.
             if max_display_w and max_display_h:
                 scale = min(max_display_w / frame_w, max_display_h / frame_h, 1.0)
                 if scale < 1.0:
@@ -486,6 +503,8 @@ def main():
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         if max(frame_w, frame_h) > 640:
+            # Downsample large frames before scoring to keep focus evaluation
+            # responsive on higher camera resolutions.
             scale = 640 / max(frame_w, frame_h)
             gray_small = cv2.resize(gray, (int(frame_w * scale), int(frame_h * scale)),
                                     interpolation=cv2.INTER_AREA)
@@ -510,6 +529,8 @@ def main():
         state["center_x"] = center_x
         state["center_y"] = center_y
 
+        # Crop first, then scale for display so zooming always uses the latest
+        # full-resolution frame data.
         roi_x0 = int(center_x - roi_w / 2)
         roi_y0 = int(center_y - roi_h / 2)
         crop = frame[roi_y0:roi_y0 + roi_h, roi_x0:roi_x0 + roi_w]
@@ -580,6 +601,8 @@ def main():
             dist_px = (dx * dx + dy * dy) ** 0.5
             label = f"{dist_px:.1f} px"
             if mm_per_pixel > 0:
+                # Optional calibration converts the same segment length from
+                # pixels into a physical distance.
                 label = f"{dist_px * mm_per_pixel:.2f} mm"
             cx = int((ax + bx) / 2)
             cy = int((ay + by) / 2)
