@@ -88,14 +88,14 @@ def load_config(path):
 
     # Read all runtime settings first, then normalize invalid values below so
     # the rest of the app can assume a consistent config shape.
-    camera_index = config.getint("camera", "index", fallback=2)
+    camera_index = get_config_int(config, "camera", "index", 0)
     backend = config.get("camera", "backend", fallback="auto").strip().lower()
-    scan_max_index = config.getint("camera", "scan_max_index", fallback=10)
-    width = config.getint("camera", "width", fallback=640)
-    height = config.getint("camera", "height", fallback=480)
-    fps = config.getint("camera", "fps", fallback=30)
+    scan_max_index = get_config_int(config, "camera", "scan_max_index", 10)
+    width = get_config_int(config, "camera", "width", 640)
+    height = get_config_int(config, "camera", "height", 480)
+    fps = get_config_int(config, "camera", "fps", 30)
     fourcc = config.get("camera", "fourcc", fallback="MJPG").strip().upper()
-    warmup_frames = config.getint("camera", "warmup_frames", fallback=8)
+    warmup_frames = get_config_int(config, "camera", "warmup_frames", 8)
     log_level = config.get("camera", "log_level", fallback="error").strip().lower()
     threshold = config.getfloat("focus", "threshold", fallback=120.0)
     mm_per_pixel = config.getfloat("measure", "mm_per_pixel", fallback=0.0)
@@ -133,14 +133,55 @@ def load_config(path):
     )
 
 
+def get_config_int(config, section, option, fallback):
+    raw = config.get(section, option, fallback=str(fallback))
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return fallback
+
+
 def backend_label(name):
     return name.upper()
 
 
 def get_backend_candidates(backend_name):
-    if backend_name in BACKEND_CODES:
+    if backend_name not in BACKEND_CODES:
+        backend_name = "auto"
+
+    if backend_name in ("dshow", "msmf"):
         return [backend_name]
-    return ["auto"]
+
+    candidates = []
+    if os.name == "nt":
+        for candidate in ("dshow", "msmf"):
+            if candidate in BACKEND_CODES:
+                candidates.append(candidate)
+    if backend_name == "any":
+        candidates.append("any")
+    candidates.append("auto")
+    return unique_preserve_order(candidates)
+
+
+def get_scan_backend_order(preferred_backend):
+    base = get_backend_candidates(preferred_backend)
+    scan_order = [name for name in base if name not in ("auto", "any")]
+    if not scan_order:
+        scan_order = base[:]
+    if preferred_backend == "any" and "any" not in scan_order:
+        scan_order.append("any")
+    return unique_preserve_order(scan_order)
+
+
+def unique_preserve_order(values):
+    unique = []
+    seen = set()
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
 
 
 def open_camera(index, backend_name, width=None, height=None, fps=None, fourcc="AUTO", warmup_frames=0):
@@ -188,16 +229,16 @@ def scan_cameras(max_index, preferred_index=None, preferred_backend="auto",
             seen.add(key)
             ordered.append(key)
 
-    add_candidate(preferred_index if preferred_index is not None else 0, preferred_backend)
-    backend_cycle = []
-    if preferred_backend in BACKEND_CODES:
-        backend_cycle.append(preferred_backend)
-    for backend_name in ("dshow", "msmf", "any", "auto"):
-        if backend_name not in backend_cycle and backend_name in BACKEND_CODES:
-            backend_cycle.append(backend_name)
+    preferred_index = preferred_index if preferred_index is not None else 0
+    for backend_name in get_backend_candidates(preferred_backend):
+        add_candidate(preferred_index, backend_name)
+
+    backend_cycle = get_scan_backend_order(preferred_backend)
 
     # Probe the preferred camera/backend first, then fall back to a broader
     # scan so unplug/replug or index changes are handled automatically.
+    # On Windows we avoid using the generic backend for every index because it
+    # can trigger noisy backend probing on machines without those devices.
     for backend_name in backend_cycle:
         for index in range(max_index):
             add_candidate(index, backend_name)
@@ -434,8 +475,12 @@ def main():
         warmup_frames,
     )
     if cap is None:
+        attempted_backends = ", ".join(backend_label(name) for name in get_scan_backend_order(backend))
         print(f"Cannot open camera index {camera_index}")
-        print("Scanned backends: DSHOW, MSMF, ANY, AUTO")
+        if backend in ("auto", "any"):
+            print(f"Scanned backends: {attempted_backends} (preferred index also tried with {backend_label(backend)})")
+        else:
+            print(f"Scanned backends: {attempted_backends}")
         print(f"Scanned indexes: 0-{scan_max_index - 1}")
         return
 
