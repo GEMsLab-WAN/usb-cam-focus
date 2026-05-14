@@ -25,6 +25,7 @@ LOG_LEVEL_CODES = {
 
 
 def laplacian_focus_score(gray):
+    # Higher variance usually means sharper edges and better focus.
     return cv2.Laplacian(gray, cv2.CV_64F).var()
 
 
