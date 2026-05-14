@@ -13,6 +13,19 @@ BACKEND_CODES = {
 }
 
 
+WINDOWS_DEVICE_CLASSES = ("Camera", "Image", "Media")
+VIDEO_DEVICE_KEYWORDS = (
+    "camera",
+    "webcam",
+    "video",
+    "capture",
+    "stream",
+    "uvc",
+    "usb video",
+    "hd usb",
+)
+
+
 LOG_LEVEL_CODES = {
     "silent": 0,
     "fatal": 1,
@@ -65,6 +78,17 @@ def get_scan_backend_order(preferred_backend):
     if preferred_backend == "any" and "any" not in scan_order:
         scan_order.append("any")
     return unique_preserve_order(scan_order)
+
+
+def get_discovery_backends(preferred_backend):
+    backends = []
+    for name in get_backend_candidates(preferred_backend):
+        if name != "auto":
+            backends.append(name)
+    for name in ("dshow", "msmf", "any"):
+        if name in BACKEND_CODES and name != "auto":
+            backends.append(name)
+    return unique_preserve_order(backends)
 
 
 def configure_opencv_logging(level_name):
@@ -179,12 +203,12 @@ def scan_cameras(max_index, preferred_index=None, preferred_backend="auto",
 
 def dedupe_cameras(found_cameras):
     unique = []
-    seen_indexes = set()
+    seen_sources = set()
     for item in found_cameras:
-        index = item["index"]
-        if index in seen_indexes:
+        source_key = (item["index"], item["backend"])
+        if source_key in seen_sources:
             continue
-        seen_indexes.add(index)
+        seen_sources.add(source_key)
         unique.append(item)
     return unique
 
@@ -200,6 +224,22 @@ def scan_with_settings(settings):
         settings.fourcc,
         settings.warmup_frames,
     ))
+
+
+def discover_all_sources(settings):
+    found = []
+    for backend_name in get_discovery_backends(settings.backend):
+        found.extend(scan_cameras(
+            settings.scan_max_index,
+            settings.camera_index,
+            backend_name,
+            settings.width,
+            settings.height,
+            settings.fps,
+            settings.fourcc,
+            settings.warmup_frames,
+        ))
+    return dedupe_cameras(found)
 
 
 def select_camera(settings):
@@ -250,7 +290,7 @@ def select_camera(settings):
 
 def try_get_windows_camera_devices_with_pnputil():
     devices = []
-    for class_name in ("Camera", "Image"):
+    for class_name in WINDOWS_DEVICE_CLASSES:
         try:
             result = subprocess.run(
                 ["pnputil", "/enum-devices", "/class", class_name],
@@ -359,9 +399,27 @@ def get_windows_camera_devices():
 
 
 def filter_windows_devices(devices, show_all=False):
-    if show_all:
-        return devices
-    return [device for device in devices if str(device.get("status", "")).lower() not in ("disconnected", "unknown")]
+    visible_devices = []
+    for device in devices:
+        if not is_likely_video_device(device):
+            continue
+        if not show_all and str(device.get("status", "")).lower() in ("disconnected", "unknown"):
+            continue
+        visible_devices.append(device)
+    return visible_devices
+
+
+def is_likely_video_device(device):
+    class_name = str(device.get("class_name", "")).lower()
+    if class_name in ("camera", "image"):
+        return True
+
+    haystack = " ".join([
+        str(device.get("name", "")),
+        str(device.get("driver", "")),
+        str(device.get("instance_id", "")),
+    ]).lower()
+    return any(keyword in haystack for keyword in VIDEO_DEVICE_KEYWORDS)
 
 
 def format_resolution(width, height):
@@ -372,6 +430,10 @@ def format_opencv_camera(item):
     shape = item.get("shape")
     shape_text = f"{shape[1]}x{shape[0]}" if shape else "unknown"
     return f"index {item['index']} via {backend_label(item['backend'])} ({shape_text})"
+
+
+def get_source_choice_label(item):
+    return f"{item['index']:>2} | {backend_label(item['backend']):<5} | {format_opencv_camera(item)}"
 
 
 def print_opencv_camera_list(found_cameras):

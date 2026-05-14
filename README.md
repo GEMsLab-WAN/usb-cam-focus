@@ -10,11 +10,13 @@ pip install -r requirements.txt
 
 ## Run
 
-```
+```bash
 python focus_cam.py
 ```
 
-or double-click `run_focus_cam.bat`.
+默认会进入交互式 CLI 菜单。
+
+也可以双击 `run_focus_cam.bat`。
 
 Useful CLI commands:
 
@@ -23,20 +25,23 @@ python focus_cam.py list
 python focus_cam.py doctor
 python focus_cam.py run --select-camera
 python focus_cam.py run --backend dshow --index 0
+python focus_cam.py menu
 ```
 
 What they do:
 
-- `run`: start the preview window
-- `list`: probe OpenCV cameras and print Windows camera devices
-- `doctor`: show a richer diagnosis when a camera does not open
-- `--select-camera`: interactively choose a probed camera before preview starts
+- `menu`: 打开交互式 CLI 菜单
+- `run`: 直接启动预览窗口
+- `list`: 扫描 OpenCV 可打开的视频源，并打印 Windows 相机/视频设备
+- `doctor`: 输出更完整的诊断信息
+- `--select-camera`: 启动前交互式选择一个已探测到的视频源
 
 ## Project Structure
 
 - `focus_cam.py`: thin CLI entrypoint and command routing
+- `cli_ui.py`: terminal menu, list, and diagnostic commands
 - `camera_runtime.py`: config loading, runtime settings, CLI override normalization
-- `camera_devices.py`: OpenCV camera open/probe/scan logic and Windows device diagnostics
+- `camera_devices.py`: OpenCV source open/probe/scan logic and Windows camera/video device diagnostics
 - `focus_preview.py`: preview window, focus scoring, mouse interaction, hotkeys
 - `run_focus_cam.bat`: Windows launcher that forwards CLI args
 

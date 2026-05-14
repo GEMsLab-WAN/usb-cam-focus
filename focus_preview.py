@@ -3,7 +3,7 @@ import os
 
 import cv2
 
-from camera_devices import backend_label, dedupe_cameras, format_opencv_camera, open_camera, print_scan_failure_summary, print_windows_device_list, select_camera, set_camera_props, get_windows_camera_devices
+from camera_devices import backend_label, dedupe_cameras, format_opencv_camera, get_source_choice_label, open_camera, print_scan_failure_summary, print_windows_device_list, select_camera, set_camera_props, get_windows_camera_devices
 
 
 def laplacian_focus_score(gray):
@@ -153,7 +153,7 @@ def choose_camera_interactively(found_cameras, current_index, current_backend):
     for pos, item in enumerate(found_cameras, start=1):
         if item["index"] == current_index and item["backend"] == current_backend:
             default_choice = pos
-        print(f"  {pos}. {format_opencv_camera(item)}")
+        print(f"  {pos}. {get_source_choice_label(item)}")
 
     prompt = f"Select camera [Enter keeps {default_choice}]: "
     try:
