@@ -33,3 +33,5 @@ Mouse:
 ## Config
 
 Edit `config.ini` to set defaults.
+For the Lito USB3.0 microscope camera, keep `backend = lito`; it uses the
+official Lito SDK installed under `C:\Program Files\Lito\LitoDigital\x64`.

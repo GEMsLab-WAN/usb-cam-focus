@@ -1,14 +1,18 @@
 import configparser
+import ctypes
 from collections import deque
 import os
+import threading
 
 import cv2
+import numpy as np
 
 
 BACKEND_CODES = {
     "auto": None,
     "any": getattr(cv2, "CAP_ANY", None),
     "dshow": getattr(cv2, "CAP_DSHOW", None),
+    "lito": "lito",
     "msmf": getattr(cv2, "CAP_MSMF", None),
 }
 
@@ -132,13 +136,239 @@ def backend_label(name):
     return name.upper()
 
 
+def unique_preserve_order(values):
+    unique = []
+    seen = set()
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
+
+
 def get_backend_candidates(backend_name):
-    if backend_name in BACKEND_CODES:
+    if backend_name not in BACKEND_CODES:
+        backend_name = "auto"
+
+    if backend_name == "lito":
         return [backend_name]
-    return ["auto"]
+    if backend_name in ("dshow", "msmf"):
+        return [backend_name]
+
+    candidates = []
+    if os.name == "nt":
+        candidates.extend(["lito", "dshow", "msmf"])
+    if backend_name == "any":
+        candidates.append("any")
+    candidates.append("auto")
+    return unique_preserve_order(candidates)
+
+
+def get_scan_backend_order(preferred_backend):
+    if preferred_backend in ("lito", "dshow", "msmf"):
+        return [preferred_backend]
+
+    backends = get_backend_candidates(preferred_backend)
+    if preferred_backend == "any":
+        backends.append("any")
+    return unique_preserve_order(backends)
+
+
+class LitoResolution(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint),
+        ("height", ctypes.c_uint),
+    ]
+
+
+class LitoModelV2(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("flag", ctypes.c_ulonglong),
+        ("maxspeed", ctypes.c_uint),
+        ("preview", ctypes.c_uint),
+        ("still", ctypes.c_uint),
+        ("maxfanspeed", ctypes.c_uint),
+        ("ioctrol", ctypes.c_uint),
+        ("xpixsz", ctypes.c_float),
+        ("ypixsz", ctypes.c_float),
+        ("res", LitoResolution * 16),
+    ]
+
+
+class LitoDeviceV2(ctypes.Structure):
+    _fields_ = [
+        ("displayname", ctypes.c_wchar * 64),
+        ("id", ctypes.c_wchar * 64),
+        ("model", ctypes.POINTER(LitoModelV2)),
+    ]
+
+
+class LitoCameraCapture:
+    _dll = None
+    _callback_type = ctypes.WINFUNCTYPE(None, ctypes.c_uint, ctypes.c_void_p)
+
+    @classmethod
+    def _load_dll(cls):
+        if cls._dll is not None:
+            return cls._dll
+
+        dll_dir = os.environ.get("LITO_SDK_DIR", r"C:\Program Files\Lito\LitoDigital\x64")
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(dll_dir)
+        dll = ctypes.WinDLL(os.path.join(dll_dir, "litocam.dll"))
+
+        handle = ctypes.c_void_p
+        hresult = ctypes.c_long
+        dll.Litocam_EnumV2.argtypes = [ctypes.POINTER(LitoDeviceV2)]
+        dll.Litocam_EnumV2.restype = ctypes.c_uint
+        dll.Litocam_Open.argtypes = [ctypes.c_wchar_p]
+        dll.Litocam_Open.restype = handle
+        dll.Litocam_Close.argtypes = [handle]
+        dll.Litocam_get_Size.argtypes = [
+            handle,
+            ctypes.POINTER(ctypes.c_long),
+            ctypes.POINTER(ctypes.c_long),
+        ]
+        dll.Litocam_get_Size.restype = hresult
+        dll.Litocam_put_eSize.argtypes = [handle, ctypes.c_uint]
+        dll.Litocam_put_eSize.restype = hresult
+        dll.Litocam_StartPullModeWithCallback.argtypes = [
+            handle,
+            cls._callback_type,
+            ctypes.c_void_p,
+        ]
+        dll.Litocam_StartPullModeWithCallback.restype = hresult
+        dll.Litocam_PullImage.argtypes = [
+            handle,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        dll.Litocam_PullImage.restype = hresult
+        dll.Litocam_Stop.argtypes = [handle]
+        dll.Litocam_Stop.restype = hresult
+
+        cls._dll = dll
+        return dll
+
+    @classmethod
+    def enumerate_devices(cls):
+        try:
+            dll = cls._load_dll()
+        except OSError:
+            return []
+
+        devices = (LitoDeviceV2 * 16)()
+        count = dll.Litocam_EnumV2(devices)
+        return [devices[i] for i in range(count)]
+
+    def __init__(self, index=0, width=None, height=None):
+        self.dll = None
+        self.handle = None
+        self.device_name = None
+        self.frame_w = 0
+        self.frame_h = 0
+        self._buffer = None
+        self._image_event = threading.Event()
+        self._callback = self._callback_type(self._on_camera_event)
+
+        try:
+            self.dll = self._load_dll()
+            devices = self.enumerate_devices()
+        except OSError:
+            return
+        if not devices:
+            return
+        if index < 0 or index >= len(devices):
+            index = 0
+
+        device = devices[index]
+        self.device_name = device.displayname
+        self.handle = self.dll.Litocam_Open(device.id)
+        if not self.handle:
+            self.handle = None
+            return
+
+        self._select_resolution(device, width, height)
+        if not self._update_size():
+            self.release()
+            return
+
+        if self.dll.Litocam_StartPullModeWithCallback(self.handle, self._callback, None) != 0:
+            self.release()
+
+    def _select_resolution(self, device, width, height):
+        if not device.model:
+            return
+        model = device.model.contents
+        preview_count = min(model.preview, len(model.res))
+        if preview_count <= 0:
+            return
+
+        selected = 0
+        if width and height:
+            selected = min(
+                range(preview_count),
+                key=lambda idx: abs(model.res[idx].width - width) + abs(model.res[idx].height - height),
+            )
+        self.dll.Litocam_put_eSize(self.handle, selected)
+
+    def _update_size(self):
+        width = ctypes.c_long()
+        height = ctypes.c_long()
+        if self.dll.Litocam_get_Size(self.handle, ctypes.byref(width), ctypes.byref(height)) != 0:
+            return False
+        self.frame_w = width.value
+        self.frame_h = height.value
+        self._buffer = (ctypes.c_ubyte * (self.frame_w * self.frame_h * 4))()
+        return True
+
+    def _on_camera_event(self, event, _ctx):
+        if event == 4:
+            self._image_event.set()
+
+    def isOpened(self):
+        return self.handle is not None
+
+    def read(self):
+        if not self.isOpened():
+            return False, None
+        if not self._image_event.wait(3.0):
+            return False, None
+        self._image_event.clear()
+
+        width = ctypes.c_uint()
+        height = ctypes.c_uint()
+        result = self.dll.Litocam_PullImage(
+            self.handle,
+            ctypes.cast(self._buffer, ctypes.c_void_p),
+            32,
+            ctypes.byref(width),
+            ctypes.byref(height),
+        )
+        if result != 0:
+            return False, None
+
+        frame = np.ctypeslib.as_array(self._buffer).reshape((height.value, width.value, 4))
+        return True, frame[:, :, :3].copy()
+
+    def release(self):
+        if self.handle is not None:
+            self.dll.Litocam_Stop(self.handle)
+            self.dll.Litocam_Close(self.handle)
+            self.handle = None
+
+    def set(self, _prop, _value):
+        return False
 
 
 def open_camera(index, backend_name, width=None, height=None, fps=None, fourcc="AUTO", warmup_frames=0):
+    if backend_name == "lito":
+        return LitoCameraCapture(index, width, height)
+
     backend_code = BACKEND_CODES.get(backend_name)
     if backend_code is None:
         cap = cv2.VideoCapture(index)
@@ -182,14 +412,11 @@ def scan_cameras(max_index, preferred_index=None, preferred_backend="auto",
             seen.add(key)
             ordered.append(key)
 
-    add_candidate(preferred_index if preferred_index is not None else 0, preferred_backend)
-    backend_cycle = []
-    if preferred_backend in BACKEND_CODES:
-        backend_cycle.append(preferred_backend)
-    for backend_name in ("dshow", "msmf", "any", "auto"):
-        if backend_name not in backend_cycle and backend_name in BACKEND_CODES:
-            backend_cycle.append(backend_name)
+    preferred_index = preferred_index if preferred_index is not None else 0
+    for backend_name in get_backend_candidates(preferred_backend):
+        add_candidate(preferred_index, backend_name)
 
+    backend_cycle = get_scan_backend_order(preferred_backend)
     for backend_name in backend_cycle:
         for index in range(max_index):
             add_candidate(index, backend_name)
